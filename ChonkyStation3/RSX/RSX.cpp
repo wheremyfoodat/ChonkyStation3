@@ -18,26 +18,22 @@ void RSX::initGL() {
     //OpenGL::setClearDepth(-1.0f);
     OpenGL::clearDepth();
     vao.create();
-    vbo.create();
     vao.bind();
-    vbo.bind();
-    glGenBuffers(1, &ibo);
-    glGenBuffers(1, &quad_ibo);
 
+    constexpr size_t vertex_buffer_size = 32_MB;
+    constexpr size_t index_buffer_size = 16_MB;
+    constexpr size_t quad_index_buffer_size = 8_MB;
+
+    vbo = StreamBuffer::Create(GL_ARRAY_BUFFER, vertex_buffer_size);
+    ibo = StreamBuffer::Create(GL_ELEMENT_ARRAY_BUFFER, index_buffer_size);
+    quad_ibo = StreamBuffer::Create(GL_ELEMENT_ARRAY_BUFFER, quad_index_buffer_size);
+
+    // Bind our vbo. We never unbind it, which might cause issues in the future
+    vbo->Bind();
     OpenGL::setDepthFunc(OpenGL::DepthFunc::Less);
     OpenGL::disableScissor();
     OpenGL::setFillMode(OpenGL::FillMode::FillPoly);
     OpenGL::setBlendEquation(OpenGL::BlendEquation::Add);
-
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quad_ibo);
-    quad_index_array.push_back(0);
-    quad_index_array.push_back(1);
-    quad_index_array.push_back(2);
-    quad_index_array.push_back(2);
-    quad_index_array.push_back(3);
-    quad_index_array.push_back(0);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, quad_index_array.size() * 4, quad_index_array.data(), GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
 
     fb.create();
 
@@ -130,12 +126,13 @@ void RSX::compileProgram() {
     }
 }
 
-void RSX::setupVAO() {
+void RSX::setupVAO(size_t vertexBufferOffset) {
     log("Vertex configuration:\n");
     for (auto& binding : vertex_array.bindings) {
         if (!binding.size) continue;
         log("Attribute %d: size: %d, stride %d, type: %d, offs: 0x%08x\n", binding.index, binding.size, binding.stride, binding.type, binding.offset);
-        u32 offs_in_buf = binding.offset - vertex_array.getBase();
+        size_t offs_in_buf = vertexBufferOffset + binding.offset - vertex_array.getBase();
+
         // Setup VAO attribute
         switch (binding.type) {
         case 6:
@@ -413,9 +410,9 @@ void RSX::bindBuffer() {
     glActiveTexture(GL_TEXTURE0 + 0);
 }
 
-void RSX::setupForDrawing() {
+void RSX::setupForDrawing(size_t vertexBufferOffset) {
     compileProgram();
-    setupVAO();
+    setupVAO(vertexBufferOffset);
     uploadTexture();
     uploadVertexConstants();
     uploadFragmentUniforms();
@@ -914,6 +911,9 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
         const u32 prim = args[0];
         log("Primitive: 0x%0x\n", prim);
 
+        size_t offsets[16];
+        offsets[0] = 0;
+
         if (prim == 0) {   // End
             //vertex_array.bindings.clear();
 
@@ -930,21 +930,7 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
                         buffer.resize(old_size + binding.data.size());
                         std::memcpy(&buffer[old_size], binding.data.data(), binding.data.size());
 
-                        // Setup VAO attribute
-                        switch (binding.type) {
-                        case 2:
-                            vao.setAttributeFloat<float>(binding.index, binding.size, binding.stride, (void*)old_size, false);
-                            break;
-                        case 4:
-                            vao.setAttributeFloat<GLubyte>(binding.index, binding.size, binding.stride, (void*)old_size, true);
-                            break;
-                        case 5:
-                            vao.setAttributeFloat<GLshort>(binding.index, binding.size, binding.stride, (void*)old_size, false);
-                            break;
-                        default:
-                            Helpers::panic("Unimplemented vertex attribute type %d\n", binding.type);
-                        }
-                        vao.enableAttribute(binding.index);
+                        offsets[binding.index + 1] = old_size;
                     }
                 }
 
@@ -956,9 +942,10 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
                 bindBuffer();
                 OpenGL::setScissor(scissor_x, 720 - (scissor_y + scissor_height), scissor_width, scissor_height);
 
+                size_t iboOffset = 0;
+
                 // Hack for quads
                 if (primitive == CELL_GCM_PRIMITIVE_QUADS) {
-                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quad_ibo);
                     quad_index_array.clear();
                     for (int i = 0; i < n_verts / 4; i++) {
                         if (i > 0) {
@@ -971,12 +958,37 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
                         quad_index_array.push_back((i * 4) + 3);
                         quad_index_array.push_back((i * 4) + 2);
                     }
-                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, quad_index_array.size() * 4, quad_index_array.data(), GL_STATIC_DRAW);
-                    glBufferData(GL_ARRAY_BUFFER, buffer.size(), (void*)buffer.data(), GL_STATIC_DRAW);
-                    glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, 0);
+
+                    iboOffset = bindAndUploadQuadIBO(quad_index_array).buffer_offset;
                 }
-                else {
-                    glBufferData(GL_ARRAY_BUFFER, buffer.size(), (void*)buffer.data(), GL_STATIC_DRAW);
+
+                uintptr_t vertexBufferOffset = uploadVertexData(buffer).buffer_offset;
+
+                for (auto& binding : immediate_data.bindings) {
+                    if (binding.n_verts > 0) {    // Binding is active
+                        // Setup VAO attribute
+                        size_t offset = vertexBufferOffset + offsets[binding.index];
+
+                        switch (binding.type) {
+                        case 2:
+                            vao.setAttributeFloat<float>(binding.index, binding.size, binding.stride, (void*)offset, false);
+                            break;
+                        case 4:
+                            vao.setAttributeFloat<GLubyte>(binding.index, binding.size, binding.stride, (void*)offset, true);
+                            break;
+                        case 5:
+                            vao.setAttributeFloat<GLshort>(binding.index, binding.size, binding.stride, (void*)offset, false);
+                            break;
+                        default:
+                            Helpers::panic("Unimplemented vertex attribute type %d\n", binding.type);
+                        }
+                        vao.enableAttribute(binding.index);
+                    }
+                }
+
+                if (primitive == CELL_GCM_PRIMITIVE_QUADS) {
+                    glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, (void*)uintptr_t(iboOffset));
+                } else {
                     glDrawArrays(getPrimitive(primitive), 0, n_verts);
                 }
 
@@ -989,8 +1001,6 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
 
             // Inlined array
             if (inline_array.size()) {
-                setupForDrawing();
-
                 // Find how many vertices worth of data we have
                 u32 highest = 0;
                 AttributeBinding* highest_binding = nullptr;
@@ -1019,7 +1029,6 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
 
                 // Hack for quads
                 if (primitive == CELL_GCM_PRIMITIVE_QUADS) {
-                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quad_ibo);
                     quad_index_array.clear();
                     for (int i = 0; i < n_vertices / 4; i++) {
                         if (i > 0) {
@@ -1032,12 +1041,13 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
                         quad_index_array.push_back((i * 4) + 3);
                         quad_index_array.push_back((i * 4) + 2);
                     }
-                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, quad_index_array.size() * 4, quad_index_array.data(), GL_STATIC_DRAW);
-                    glBufferData(GL_ARRAY_BUFFER, vtx_buf.size(), (void*)vtx_buf.data(), GL_STATIC_DRAW);
-                    glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, 0);
+                    auto ibo_res = bindAndUploadQuadIBO(quad_index_array);
+
+                    setupForDrawing(uploadVertexData(vtx_buf).buffer_offset);
+                    glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, (void*)uintptr_t(ibo_res.buffer_offset));
                 }
                 else {
-                    glBufferData(GL_ARRAY_BUFFER, vtx_buf.size(), (void*)vtx_buf.data(), GL_STATIC_DRAW);
+                    setupForDrawing(uploadVertexData(vtx_buf).buffer_offset);
                     glDrawArrays(getPrimitive(primitive), 0, n_vertices);
                 }
 
@@ -1051,8 +1061,6 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
     }
 
     case NV4097_DRAW_ARRAYS: {
-        setupForDrawing();
-
         std::vector<u8> vtx_buf;
         int n_verts = 0;
         for (auto& j : args) {
@@ -1067,7 +1075,6 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
 
         // Hack for quads
         if (primitive == CELL_GCM_PRIMITIVE_QUADS) {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quad_ibo);
             quad_index_array.clear();
             for (int i = 0; i < n_verts / 4; i++) {
                 if (i > 0) {
@@ -1080,12 +1087,13 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
                 quad_index_array.push_back((i * 4) + 3);
                 quad_index_array.push_back((i * 4) + 2);
             }
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, quad_index_array.size() * 4, quad_index_array.data(), GL_STATIC_DRAW);
-            glBufferData(GL_ARRAY_BUFFER, vtx_buf.size(), (void*)vtx_buf.data(), GL_STATIC_DRAW);
-            glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, 0);
+            auto ibo_res = bindAndUploadQuadIBO(quad_index_array);
+
+            setupForDrawing(uploadVertexData(vtx_buf).buffer_offset);
+            glDrawElements(getPrimitive(primitive), quad_index_array.size(), GL_UNSIGNED_INT, (void*)uintptr_t(ibo_res.buffer_offset));
         }
         else {
-            glBufferData(GL_ARRAY_BUFFER, vtx_buf.size(), (void*)vtx_buf.data(), GL_STATIC_DRAW);
+            setupForDrawing(uploadVertexData(vtx_buf).buffer_offset);
             glDrawArrays(getPrimitive(primitive), 0, n_verts);
         }
 
@@ -1119,8 +1127,6 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
     }
 
     case NV4097_DRAW_INDEX_ARRAY: {
-        setupForDrawing();
-
         std::vector<u32> indices;
         u32 highest_index = 0;
 
@@ -1170,10 +1176,9 @@ void RSX::doCmd(u32 cmd_num, std::deque<u32>& args) {
         std::vector<u8> vtx_buf;
         getVertices(n_vertices, vtx_buf);
 
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * 4, indices.data(), GL_STATIC_DRAW);
-        glBufferData(GL_ARRAY_BUFFER, vtx_buf.size(), (void*)vtx_buf.data(), GL_STATIC_DRAW);
-        glDrawElements(getPrimitive(primitive), indices.size(), GL_UNSIGNED_INT, 0);
+        auto iboRes = bindAndUploadIBO(indices);
+        setupForDrawing(uploadVertexData(vtx_buf).buffer_offset);
+        glDrawElements(getPrimitive(primitive), indices.size(), GL_UNSIGNED_INT, (void*)uintptr_t(iboRes.buffer_offset));
 
         args.clear();
         break;
@@ -1481,4 +1486,34 @@ void RSX::checkGLError() {
     while ((err = glGetError()) != GL_NO_ERROR) {
         Helpers::panic("GL error 0x%x\n", err);
     }
+}
+
+RSX::MappingResult RSX::bindAndUploadIBO(const std::vector<u32>& indices) {
+    ibo->Bind();
+    const size_t index_buffer_size = indices.size() * sizeof(u32);
+    auto ibo_res = ibo->Map(4, index_buffer_size);
+    std::memcpy(ibo_res.pointer, indices.data(), index_buffer_size);
+    ibo->Unmap(index_buffer_size);
+
+    return ibo_res;
+}
+
+RSX::MappingResult RSX::bindAndUploadQuadIBO(const std::vector<u32>& indices) {
+    quad_ibo->Bind();
+    const size_t index_buffer_size = indices.size() * sizeof(u32);
+    auto ibo_res = quad_ibo->Map(4, index_buffer_size);
+    std::memcpy(ibo_res.pointer, indices.data(), index_buffer_size);
+    quad_ibo->Unmap(index_buffer_size);
+
+    return ibo_res;
+}
+
+RSX::MappingResult RSX::uploadVertexData(const std::vector<u8>& data) {
+    // vbo->Bind();
+    const size_t size = data.size() * sizeof(u8);
+    auto vbo_res = vbo->Map(4, size);
+    std::memcpy(vbo_res.pointer, data.data(), size);
+    vbo->Unmap(size);
+
+    return vbo_res;
 }

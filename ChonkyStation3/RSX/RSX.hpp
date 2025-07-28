@@ -4,9 +4,11 @@
 #include <logger.hpp>
 #include <opengl.hpp>
 
+#include <array>
 #include <unordered_map>
 #include <stack>
 #include <deque>
+#include <memory>
 
 #include <VertexShaderDecompiler.hpp>
 #include <FragmentShaderDecompiler.hpp>
@@ -14,6 +16,7 @@
 #include <RSXCache.hpp>
 #include <Modules/CellGcmSys.hpp>
 
+#include "gl/stream_buffer.hpp"
 
 class PlayStation3;
 
@@ -212,15 +215,19 @@ public:
     bool has_immediate_data = false;
 
     OpenGL::VertexArray vao;
-    OpenGL::VertexBuffer vbo;
     OpenGL::Shader vertex, fragment;
     OpenGL::Program program;
     OpenGL::Texture tex;
     OpenGL::Framebuffer fb;
     OpenGL::Texture depth_tex;
 
-    GLuint ibo;
-    GLuint quad_ibo;
+    // Stream buffers for upload vertex data, index data and UBO data
+    using StreamBuffer = OpenGLStreamBuffer;
+    using MappingResult = StreamBuffer::MappingResult;
+
+    std::unique_ptr<StreamBuffer> vbo;
+    std::unique_ptr<StreamBuffer> ibo;
+    std::unique_ptr<StreamBuffer> quad_ibo;
 
     void checkGLError();
 
@@ -251,7 +258,7 @@ public:
 
     class ImmediateDataArray {
     public:
-        AttributeBinding bindings[15];
+        std::array<AttributeBinding, 15> bindings;
     };
     ImmediateDataArray immediate_data;
 
@@ -299,14 +306,18 @@ public:
     IndexArray index_array;
 
     void compileProgram();
-    void setupVAO();
+    void setupVAO(size_t vertexBufferSize);
     template<bool is_inline_array = false> void getVertices(u32 n_vertices, std::vector<u8>& vtx_buf, u32 start = 0);
     void uploadVertexConstants();
     void uploadFragmentUniforms();
     void uploadTexture();
     void swizzleTexture(u8* src, u8* dst, u32 width, u32 height, u32 pixel_size);
     void bindBuffer();
-    void setupForDrawing();
+    void setupForDrawing(size_t vertexBufferOffset);
+
+    MappingResult bindAndUploadIBO(const std::vector<u32>& indices);
+    MappingResult bindAndUploadQuadIBO(const std::vector<u32>& indices);
+    MappingResult uploadVertexData(const std::vector<u8>& data);
 
     u32 getRawTextureFormat(u8 fmt) { return fmt & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN); }
     GLuint getTexturePixelFormat(u8 fmt);
