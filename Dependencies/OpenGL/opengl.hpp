@@ -30,7 +30,7 @@
 #include <type_traits>
 #include <utility>
 
-#include <glad/include/glad/glad.h>
+#include <glad/gl.h>
 
  // Check if we have C++20. If yes, we can add C++20 std::span support
 #ifdef _MSVC_LANG // MSVC does not properly define __cplusplus without a compiler flag...
